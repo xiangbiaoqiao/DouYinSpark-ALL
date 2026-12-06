@@ -1,6 +1,5 @@
 """主任务 — 边滚动好友列表边匹配目标，找到立即发消息"""
 import traceback
-import json
 import time
 from core.signer import Signer
 from core.msg_builder import build_message
@@ -19,14 +18,19 @@ _SCROLL_CONTAINER_JS = """
     const grids = document.querySelectorAll('.ReactVirtualized__Grid');
     let el = null;
     for (const g of grids) {
-        if (g.scrollHeight <= g.clientHeight) continue;
+        if (g.clientHeight <= 0 || g.scrollHeight <= g.clientHeight) continue;
         if (!g.querySelector('[class*="item-header-name-"]')) continue;
         if (!el || g.scrollHeight > el.scrollHeight) el = g;
     }
     if (!el) el = document.querySelector('[class*="semi-list"]') ||
                    document.querySelector('#sub-app ul');
-    if (el && el.scrollTop + el.clientHeight < el.scrollHeight - 10) {
-        el.scrollTop += 800; return true;
+    if (!el) return false;
+    const prevTop = el.scrollTop;
+    if (el.scrollTop + el.clientHeight < el.scrollHeight - 10) {
+        // 按可见高度的 60% 滚动，保证相邻两屏有 40% 重叠，避免虚拟列表跳行漏人
+        const step = Math.max(200, Math.floor(el.clientHeight * 0.6));
+        el.scrollTop = Math.min(el.scrollTop + step, el.scrollHeight);
+        return el.scrollTop > prevTop;
     }
     return false;
 }
@@ -36,7 +40,7 @@ _GRID_TOP_JS = """
 () => {
     let el = null;
     document.querySelectorAll('.ReactVirtualized__Grid').forEach(g => {
-        if (g.scrollHeight > g.clientHeight &&
+        if (g.clientHeight > 0 && g.scrollHeight > g.clientHeight &&
             g.querySelector('[class*="item-header-name-"]') &&
             (!el || g.scrollHeight > el.scrollHeight)) el = g;
     });
@@ -44,21 +48,22 @@ _GRID_TOP_JS = """
 }
 """
 
-# 在虚拟列表中定位目标并点击（不要求视觉完全可见，点击后由调用方确认聊天框是否打开）
+# 在主虚拟列表中定位目标并点击（限制在主 grid 内，避免误点隐藏容器）
 _FIND_AND_CLICK_JS = """
 (arg) => {
     const nick = arg.nick, exact = arg.exact;
     let grid = null;
     document.querySelectorAll('.ReactVirtualized__Grid').forEach(g => {
-        if (g.scrollHeight > g.clientHeight &&
+        if (g.clientHeight > 0 && g.scrollHeight > g.clientHeight &&
             g.querySelector('[class*="item-header-name-"]') &&
             (!grid || g.scrollHeight > grid.scrollHeight)) grid = g;
     });
     if (!grid) return 'no-grid';
     const gr = grid.getBoundingClientRect();
     let best = null, bestDist = Infinity, count = 0;
-    document.querySelectorAll('[class*="item-header-name-"]').forEach(s => {
-        const hit = exact ? s.textContent === nick : s.textContent.indexOf(nick) >= 0;
+    grid.querySelectorAll('[class*="item-header-name-"]').forEach(s => {
+        const text = (s.textContent || '').trim();
+        const hit = exact ? text === nick : text.indexOf(nick) >= 0;
         if (!hit || s.offsetParent === null) return;
         count++;
         const r = s.getBoundingClientRect();
@@ -71,12 +76,32 @@ _FIND_AND_CLICK_JS = """
 }
 """
 
+# 校验右侧聊天框已打开，且聊天窗口顶部标题确实切换为当前目标，防止发重给上一个人
 _CHAT_OPENED_JS = """
-() => {
-    const el = document.querySelector('[class*="chat-input-"]');
-    return !!el && el.offsetParent !== null;
+(arg) => {
+    const input = document.querySelector('[class*="chat-input-"]');
+    if (!input || input.offsetParent === null) return false;
+    if (!arg || !arg.nick) return true;
+    const headers = document.querySelectorAll('[class*="box-header-name-"]');
+    for (const h of headers) {
+        if (h.offsetParent === null) continue;
+        const text = (h.textContent || '').trim();
+        const hit = arg.exact ? text === arg.nick : text.indexOf(arg.nick) >= 0;
+        if (hit) return true;
+    }
+    return false;
 }
 """
+
+
+def _wait_chat_opened(page, nick, exact=True, timeout_sec=5.0):
+    """轮询等待右侧聊天窗口真正切换到目标对象"""
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if page.evaluate(_CHAT_OPENED_JS, {"nick": nick, "exact": exact}):
+            return True
+        time.sleep(0.4)
+    return False
 
 
 def _type_and_send(page, label, logger):
@@ -84,9 +109,10 @@ def _type_and_send(page, label, logger):
     chat_input = page.locator('xpath=//div[contains(@class, "chat-input-")]')
     chat_input.wait_for(timeout=config.get("browserTimeout", 120000))
     message = build_message()
-    for line in message.split("\\n"):
+    lines = message.split("\\n")
+    for idx, line in enumerate(lines):
         chat_input.type(line)
-        if line != message.split("\\n")[-1]:
+        if idx != len(lines) - 1:
             chat_input.press("Shift+Enter")
     logger.debug(f"发送: {message[:50]}...")
     chat_input.press("Enter")
@@ -103,6 +129,13 @@ def _match_target(mapping, target, mode):
         if v["nickname"] == str(target):
             return v
     return None
+
+
+def _all_targets_found(mapping, targets, mode):
+    """判断配置的所有目标是否都已出现在映射中"""
+    if not targets:
+        return False
+    return all(_match_target(mapping, t, mode) is not None for t in targets)
 
 
 def handle_response_for_map(resp, mapping):
@@ -122,27 +155,63 @@ def handle_response_for_map(resp, mapping):
         pass
 
 
-def scroll_and_find(page, mapping, logger):
-    """滚动好友列表，拦截 user_detail 收集映射"""
+def scroll_and_find(page, mapping, targets, logger):
+    """滚动好友列表，拦截 user_detail 收集映射；找齐所有目标或滚到底部后结束"""
     def on_resp(resp):
         handle_response_for_map(resp, mapping)
 
     page.on("response", on_resp)
-
     try:
-        page.locator(
-            'xpath=//*[@id="sub-app"]/div/div/div[1]/div[2]'
-        ).click(timeout=5000)
-    except Exception:
-        pass
-    time.sleep(config.get("friendListTimeout", 2000) / 1000)
+        try:
+            page.locator(
+                'xpath=//*[@id="sub-app"]/div/div/div[1]/div[2]'
+            ).click(timeout=5000)
+        except Exception:
+            pass
+        time.sleep(config.get("friendListTimeout", 2000) / 1000)
 
-    for _ in range(80):
-        page.evaluate(_SCROLL_CONTAINER_JS)
-        time.sleep(0.3)
+        page.evaluate(_GRID_TOP_JS)
+        time.sleep(0.5)
 
-    page.remove_listener("response", on_resp)
+        for _ in range(400):
+            if _all_targets_found(mapping, targets, matchMode):
+                logger.debug("已提前收集齐全部目标好友映射")
+                break
+            moved = page.evaluate(_SCROLL_CONTAINER_JS)
+            time.sleep(0.35)
+            if not moved:
+                # 到底部后再多等一拍让最后的 user_detail 返回，确认没有新加载项
+                time.sleep(1.0)
+                if not page.evaluate(_SCROLL_CONTAINER_JS):
+                    break
+        time.sleep(1.0)
+    finally:
+        page.remove_listener("response", on_resp)
     logger.debug(f"收集到 {len(mapping)} 个 short_id 映射")
+
+
+def _locate_and_open_chat(page, nick, exact=True):
+    """从列表顶部逐步向下滚动，找到目标并确认右侧聊天窗口标题切换成功"""
+    page.evaluate(_GRID_TOP_JS)
+    time.sleep(0.4)
+
+    for _ in range(400):
+        res = page.evaluate(_FIND_AND_CLICK_JS, {"nick": nick, "exact": exact})
+        if isinstance(res, str) and res.startswith("clicked"):
+            if _wait_chat_opened(page, nick, exact=exact, timeout_sec=5.0):
+                return True
+
+        moved = page.evaluate(_SCROLL_CONTAINER_JS)
+        time.sleep(0.3)
+        if not moved:
+            # 到达底部后最后检查一次
+            res = page.evaluate(_FIND_AND_CLICK_JS, {"nick": nick, "exact": exact})
+            if isinstance(res, str) and res.startswith("clicked"):
+                if _wait_chat_opened(page, nick, exact=exact, timeout_sec=5.0):
+                    return True
+            break
+
+    return False
 
 
 def try_click_and_send(page, target, mapping, logger):
@@ -153,29 +222,13 @@ def try_click_and_send(page, target, mapping, logger):
         logger.warning(f"映射中未找到目标: {target}")
         return False
 
-    nickname = info["nickname"]
+    nickname = info["nickname"].strip()
 
-    # 边滚边定位，点击后确认聊天框打开（规避虚拟列表渲染时序问题）
-    page.evaluate(_GRID_TOP_JS)
-    time.sleep(0.3)
-
-    clicked = False
-    for _ in range(150):
-        res = page.evaluate(_FIND_AND_CLICK_JS, {"nick": nickname, "exact": True})
-        if isinstance(res, str) and res.startswith("clicked"):
-            time.sleep(2)
-            if page.evaluate(_CHAT_OPENED_JS):
-                clicked = True
-                break
-
-        page.evaluate(_SCROLL_CONTAINER_JS)
-        time.sleep(0.3)
-
-    if not clicked:
-        logger.warning(f"未找到可见的 {nickname}")
+    if not _locate_and_open_chat(page, nickname, exact=True):
+        logger.warning(f"未找到可见的 {nickname}（或聊天窗口未能切换过去）")
         return False
 
-    time.sleep(2)
+    time.sleep(1)
     try:
         return _type_and_send(page, nickname, logger)
     except Exception as e:
@@ -183,40 +236,64 @@ def try_click_and_send(page, target, mapping, logger):
         return False
 
 
-def do_user_task(signer, username, targets):
-    """处理单个账号"""
+def do_user_task(signer, username, targets, sent_targets):
+    """处理单个账号的私聊任务，返回未发送成功的目标列表"""
     page = signer.page
-    logger.info(f"开始处理账号 {username}")
+    remaining = [t for t in targets if str(t) not in sent_targets]
+    if not remaining:
+        return []
 
-    # 收集映射
+    logger.info(f"开始处理账号 {username}（待发送 {len(remaining)}/{len(targets)}）")
+
+    # 收集映射；如果首次未收集齐，刷新页面重试一次
     mapping = {}
-    scroll_and_find(page, mapping, logger)
+    for collect_try in range(2):
+        scroll_and_find(page, mapping, remaining, logger)
+        if mapping and _all_targets_found(mapping, remaining, matchMode):
+            break
+        if collect_try == 0:
+            missing = [t for t in remaining if _match_target(mapping, t, matchMode) is None]
+            logger.warning(f"好友映射未收齐（缺少 {len(missing)} 个），刷新页面重试收集")
+            signer.goto_chat()
 
     if not mapping:
-        logger.warning(f"未收集到好友信息")
-        return
+        logger.warning("未收集到好友信息")
+        return remaining
 
-    # 逐个目标发消息
-    for target in targets:
-        for attempt in range(config.get("taskRetryTimes", 3)):
+    failed = []
+    retry_times = config.get("taskRetryTimes", 3)
+    for target in remaining:
+        ok = False
+        for attempt in range(retry_times):
             try:
                 if try_click_and_send(page, target, mapping, logger):
+                    sent_targets.add(str(target))
+                    ok = True
                     break
             except Exception as e:
                 logger.warning(f"给 {target} 发消息失败(尝试{attempt+1}): {e}")
                 time.sleep(2)
+        if not ok:
+            failed.append(target)
 
-    logger.info(f"账号 {username} 任务完成")
+    logger.info(
+        f"账号 {username} 私聊任务完成: 成功 {len(sent_targets)}/{len(targets)}，失败 {len(failed)}"
+    )
+    return failed
 
 
-def do_group_task(signer, username, groups):
-    """群聊续火花"""
+def do_group_task(signer, username, groups, sent_groups):
+    """群聊续火花，返回未发送成功的群聊列表"""
+    valid_groups = [str(g).strip() for g in groups if str(g).strip()]
+    remaining = [g for g in valid_groups if g not in sent_groups]
+    if not remaining:
+        return []
+
     page = signer.page
-    logger.info(f"开始群聊任务: {username}")
+    logger.info(f"开始群聊任务: {username}（待发送 {len(remaining)} 个群）")
 
     # 重新导航到聊天页（私聊任务后可能跳到了 home）
-    page.goto("https://creator.douyin.com/creator-micro/data/following/chat", timeout=30000)
-    time.sleep(5)
+    signer.goto_chat()
 
     # 点击 "群消息" tab
     try:
@@ -236,46 +313,35 @@ def do_group_task(signer, username, groups):
             time.sleep(5)
     except Exception as e:
         logger.error(f"点击群消息 tab 失败: {e}")
-        return
+        return remaining
 
-    # 逐个群发消息
-    for group_name in groups:
-        group_str = str(group_name)
-        for attempt in range(config.get("taskRetryTimes", 3)):
+    failed = []
+    retry_times = config.get("taskRetryTimes", 3)
+    for group_str in remaining:
+        ok = False
+        for attempt in range(retry_times):
             try:
-                sent = _send_to_group(page, group_str, logger)
-                if sent:
+                if _send_to_group(page, group_str, logger):
+                    sent_groups.add(group_str)
+                    ok = True
                     break
             except Exception as e:
                 logger.warning(f"群 {group_str} 发消息失败(尝试{attempt+1}): {e}")
                 time.sleep(2)
+        if not ok:
+            failed.append(group_str)
 
-    logger.info(f"群聊任务完成: {username}")
+    logger.info(f"群聊任务完成: {username}（失败 {len(failed)}）")
+    return failed
 
 
 def _send_to_group(page, target, logger):
     """在群列表中找到目标群，点击并发送消息"""
-    # 滚回顶部
-    page.evaluate(_GRID_TOP_JS)
-    time.sleep(0.3)
-
-    clicked = False
-    for _ in range(150):
-        res = page.evaluate(_FIND_AND_CLICK_JS, {"nick": target, "exact": False})
-        if isinstance(res, str) and res.startswith("clicked"):
-            time.sleep(2)
-            if page.evaluate(_CHAT_OPENED_JS):
-                clicked = True
-                break
-
-        page.evaluate(_SCROLL_CONTAINER_JS)
-        time.sleep(0.3)
-
-    if not clicked:
+    if not _locate_and_open_chat(page, target, exact=False):
         logger.warning(f"未找到群聊: {target}")
         return False
 
-    time.sleep(2)
+    time.sleep(1)
     try:
         return _type_and_send(page, target, logger)
     except Exception as e:
@@ -285,27 +351,55 @@ def _send_to_group(page, target, logger):
 
 def runTasks():
     logger.info("开始执行任务")
+    all_ok = True
+    account_retries = config.get("taskRetryTimes", 3)
+
     for user in userData:
         username = user.get("username", "未知用户")
         cookies = user["cookies"]
         targets = user.get("targets", [])
-        groups = user.get("groups", [])
+        groups = [g for g in user.get("groups", []) if str(g).strip()]
 
         if not targets and not groups:
             logger.warning(f"账号 {username} 没有目标好友或群聊")
             continue
 
-        signer = None
-        try:
-            signer = Signer(cookies)
-            if targets:
-                do_user_task(signer, username, targets)
-            if groups:
-                do_group_task(signer, username, groups)
-        except Exception as e:
-            logger.error(f"账号 {username} 处理失败: {e}")
-            traceback.print_exc()
-        finally:
-            if signer:
-                signer.close()
+        sent_targets = set()
+        sent_groups = set()
+        account_ok = False
+
+        for acc_attempt in range(1, account_retries + 1):
+            signer = None
+            try:
+                signer = Signer(cookies)
+                failed_targets = []
+                failed_groups = []
+                if targets:
+                    failed_targets = do_user_task(signer, username, targets, sent_targets)
+                if groups:
+                    failed_groups = do_group_task(signer, username, groups, sent_groups)
+
+                if not failed_targets and not failed_groups:
+                    account_ok = True
+                    break
+
+                logger.warning(
+                    f"账号 {username} 第 {acc_attempt} 轮仍有未完成项"
+                    f"（好友失败 {len(failed_targets)}，群聊失败 {len(failed_groups)}）"
+                )
+            except Exception as e:
+                logger.error(f"账号 {username} 第 {acc_attempt} 轮处理失败: {e}")
+                traceback.print_exc()
+            finally:
+                if signer:
+                    signer.close()
+
+            if acc_attempt < account_retries:
+                time.sleep(10)
+
+        if not account_ok:
+            all_ok = False
+            logger.error(f"账号 {username} 经过 {account_retries} 轮尝试后仍有失败项")
+
     logger.info("所有任务执行完毕")
+    return all_ok

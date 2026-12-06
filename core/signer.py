@@ -21,7 +21,10 @@ CHROME_EXE = _find_chrome()
 
 
 class Signer:
+    CHAT_URL = "https://creator.douyin.com/creator-micro/data/following/chat"
+
     def __init__(self, cookies):
+        cookies = [dict(c) for c in cookies]
         for c in cookies:
             if "sameSite" in c:
                 del c["sameSite"]
@@ -36,17 +39,39 @@ class Signer:
                 )
             else:
                 raise
-        ctx = self._browser.new_context()
+        ctx = self._browser.new_context(viewport={"width": 1440, "height": 1080})
         ctx.set_default_navigation_timeout(120000)
         ctx.set_default_timeout(120000)
         page = ctx.new_page()
         ctx.add_cookies(cookies)
-        page.goto(
-            "https://creator.douyin.com/creator-micro/data/following/chat",
-            timeout=60000,
-        )
-        page.wait_for_timeout(5000)
         self.page = page
+        self.goto_chat()
+
+    def goto_chat(self, retries=3, timeout=60000):
+        """导航到创作者私信页面，带超时重试"""
+        last_err = None
+        for attempt in range(1, retries + 1):
+            try:
+                self.page.goto(
+                    self.CHAT_URL,
+                    wait_until="domcontentloaded",
+                    timeout=timeout,
+                )
+                # 等待核心容器或好友列表出现，避免页面骨架未就绪
+                try:
+                    self.page.wait_for_selector(
+                        ".ReactVirtualized__Grid, #sub-app",
+                        timeout=20000,
+                    )
+                except Exception:
+                    pass
+                self.page.wait_for_timeout(4000)
+                return
+            except Exception as e:
+                last_err = e
+                if attempt < retries:
+                    time.sleep(5 * attempt)
+        raise last_err
 
     def api_fetch(self, method, path, params=None, body=None):
         """通过浏览器内 fetch() 调用 API。仅用于不需要 a_bogus 的简单端点"""
@@ -68,5 +93,11 @@ class Signer:
         return self.page.evaluate(js, arg)
 
     def close(self):
-        self._browser.close()
-        self._pw.stop()
+        try:
+            self._browser.close()
+        except Exception:
+            pass
+        try:
+            self._pw.stop()
+        except Exception:
+            pass
