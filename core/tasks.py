@@ -94,6 +94,32 @@ _CHAT_OPENED_JS = """
 """
 
 
+_SEND_CONFIRM_TIMEOUT_SEC = 8.0
+_SEND_POLL_INTERVAL_SEC = 0.4
+_EXPECTED_SNIPPET_LEN = 20
+
+# 读取当前聊天窗口发送前后状态：输入框文本、发送按钮是否禁用、消息气泡数与尾部文本
+_CHAT_STATE_JS = """
+() => {
+    const input = document.querySelector('[class*="chat-input-"]');
+    const sendBtn = document.querySelector('button.chat-btn');
+    const box = document.querySelector('[class*="box-content-"]');
+    const msgNodes = box
+        ? Array.from(box.querySelectorAll('[class*="box-item-message-"]'))
+        : [];
+    const tailTextList = msgNodes
+        .slice(-3)
+        .map(node => (node.innerText || '').trim());
+    return {
+        inputText: input ? (input.innerText || input.textContent || '').trim() : '',
+        sendDisabled: sendBtn ? !!sendBtn.disabled : true,
+        messageCount: msgNodes.length,
+        tailTextList: tailTextList
+    };
+}
+"""
+
+
 def _wait_chat_opened(page, nick, exact=True, timeout_sec=5.0):
     """轮询等待右侧聊天窗口真正切换到目标对象"""
     deadline = time.time() + timeout_sec
@@ -104,19 +130,68 @@ def _wait_chat_opened(page, nick, exact=True, timeout_sec=5.0):
     return False
 
 
+def _wait_message_delivered(
+    page, before_count, expected_snippet, timeout_sec=_SEND_CONFIRM_TIMEOUT_SEC
+):
+    """轮询确认输入框已清空且消息列表新增了刚发出的消息"""
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        chat_state = page.evaluate(_CHAT_STATE_JS)
+        delivered = (
+            not chat_state["inputText"] and chat_state["messageCount"] > before_count
+        )
+        if delivered and (
+            not expected_snippet
+            or any(
+                expected_snippet in tail_text
+                for tail_text in chat_state["tailTextList"]
+            )
+        ):
+            return True
+        time.sleep(_SEND_POLL_INTERVAL_SEC)
+    return False
+
+
 def _type_and_send(page, label, logger):
-    """在已打开的聊天窗口中输入消息并发送"""
+    """在已打开的聊天窗口中输入消息、触发发送并校验真实送达"""
     chat_input = page.locator('xpath=//div[contains(@class, "chat-input-")]')
     chat_input.wait_for(timeout=config.get("browserTimeout", 120000))
+
+    before_state = page.evaluate(_CHAT_STATE_JS)
     message = build_message()
-    lines = message.split("\\n")
-    for idx, line in enumerate(lines):
+    line_list = message.replace("\\n", "\n").split("\n")
+
+    # 显式点击聚焦并清理残留草稿，避免刚切换会话时输入丢焦
+    chat_input.click()
+    chat_input.press("Control+A")
+    chat_input.press("Backspace")
+    for idx, line in enumerate(line_list):
         chat_input.type(line)
-        if idx != len(lines) - 1:
+        if idx != len(line_list) - 1:
             chat_input.press("Shift+Enter")
+
+    after_input_state = page.evaluate(_CHAT_STATE_JS)
+    if not after_input_state["inputText"] or after_input_state["sendDisabled"]:
+        logger.warning(
+            "给 %s 输入消息未生效（inputLen=%d, sendDisabled=%s），放弃本次发送以触发重试",
+            label,
+            len(after_input_state["inputText"]),
+            after_input_state["sendDisabled"],
+        )
+        return False
+
     logger.debug(f"发送: {message[:50]}...")
-    chat_input.press("Enter")
-    time.sleep(2)
+    send_btn = page.locator("button.chat-btn:not([disabled])")
+    if send_btn.count() > 0:
+        send_btn.first.click()
+    else:
+        chat_input.press("Enter")
+
+    expected_snippet = line_list[0].strip()[:_EXPECTED_SNIPPET_LEN]
+    if not _wait_message_delivered(page, before_state["messageCount"], expected_snippet):
+        logger.warning(f"给 {label} 发送后未确认送达（输入框或消息列表未更新），将重试")
+        return False
+
     logger.info(f"已给 {label} 发送续火花消息")
     return True
 
