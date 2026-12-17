@@ -1,8 +1,29 @@
 """签名器 — 管理浏览器实例，提供 API 调用和页面操作"""
+import logging
 import time
 from playwright.sync_api import sync_playwright
 
 import os as _os
+
+logger = logging.getLogger("app")
+
+_CHAT_LIST_READY_JS = """
+() => {
+    const grids = document.querySelectorAll('.ReactVirtualized__Grid');
+    for (const g of grids) {
+        if (g.clientHeight <= 0) continue;
+        const items = g.querySelectorAll('[class*="item-header-name-"]');
+        for (const el of items) {
+            if (el.offsetParent !== null) return true;
+        }
+    }
+    return false;
+}
+"""
+_CHAT_LIST_READY_TIMEOUT_MS = 30000
+_CHAT_POST_LOAD_WAIT_MS = 2000
+_USER_DETAIL_URL_KEYWORD = "user_detail"
+_HTTP_OK = 200
 
 def _find_chrome():
     """定位 Playwright 安装的 Chromium"""
@@ -45,10 +66,30 @@ class Signer:
         page = ctx.new_page()
         ctx.add_cookies(cookies)
         self.page = page
+        self.user_map = {}
+        # 导航前常驻监听 user_detail，避免首屏及刷新时的好友映射漏接
+        self.page.on("response", self._on_response)
         self.goto_chat()
 
+    def _on_response(self, resp):
+        """常驻拦截 user_detail 响应，维护 short_id 到昵称的映射"""
+        if _USER_DETAIL_URL_KEYWORD not in resp.url or resp.status != _HTTP_OK:
+            return
+        try:
+            payload = resp.json()
+            user_entry_list = payload.get("user_list", [])
+            for user_entry in user_entry_list:
+                uid = user_entry.get("user_id", "")
+                user_info = user_entry.get("user", {})
+                short_id = str(user_info.get("ShortId", ""))
+                nickname = user_info.get("nickname", "")
+                if short_id and uid:
+                    self.user_map[short_id] = {"nickname": nickname, "user_id": uid}
+        except Exception as exc:
+            logger.debug("解析 user_detail 响应失败: %s", exc)
+
     def goto_chat(self, retries=3, timeout=60000):
-        """导航到创作者私信页面，带超时重试"""
+        """导航到创作者私信页面并等待会话列表真正渲染就绪，带超时重试"""
         last_err = None
         for attempt in range(1, retries + 1):
             try:
@@ -57,18 +98,16 @@ class Signer:
                     wait_until="domcontentloaded",
                     timeout=timeout,
                 )
-                # 等待核心容器或好友列表出现，避免页面骨架未就绪
-                try:
-                    self.page.wait_for_selector(
-                        ".ReactVirtualized__Grid, #sub-app",
-                        timeout=20000,
-                    )
-                except Exception:
-                    pass
-                self.page.wait_for_timeout(4000)
+                # 等待可见会话列表渲染出好友项，避免仅命中外层空壳 #sub-app 或隐藏 tab
+                self.page.wait_for_function(
+                    _CHAT_LIST_READY_JS,
+                    timeout=_CHAT_LIST_READY_TIMEOUT_MS,
+                )
+                self.page.wait_for_timeout(_CHAT_POST_LOAD_WAIT_MS)
                 return
             except Exception as e:
                 last_err = e
+                logger.warning("私信页面第 %d/%d 次加载未就绪: %s", attempt, retries, e)
                 if attempt < retries:
                     time.sleep(5 * attempt)
         raise last_err

@@ -97,6 +97,22 @@ _CHAT_OPENED_JS = """
 _SEND_CONFIRM_TIMEOUT_SEC = 8.0
 _SEND_POLL_INTERVAL_SEC = 0.4
 _EXPECTED_SNIPPET_LEN = 20
+_FRIEND_TAB_XPATH = 'xpath=//*[@id="sub-app"]/div/div/div[1]/div[2]'
+_FRIEND_TAB_CLICK_TIMEOUT_MS = 10000
+_FRIEND_LIST_READY_TIMEOUT_MS = 15000
+_VISIBLE_LIST_READY_JS = """
+() => {
+    const grids = document.querySelectorAll('.ReactVirtualized__Grid');
+    for (const g of grids) {
+        if (g.clientHeight <= 0) continue;
+        const items = g.querySelectorAll('[class*="item-header-name-"]');
+        for (const el of items) {
+            if (el.offsetParent !== null) return true;
+        }
+    }
+    return false;
+}
+"""
 
 # 读取当前聊天窗口发送前后状态：输入框文本、发送按钮是否禁用、消息气泡数与尾部文本
 _CHAT_STATE_JS = """
@@ -231,18 +247,23 @@ def handle_response_for_map(resp, mapping):
 
 
 def scroll_and_find(page, mapping, targets, logger):
-    """滚动好友列表，拦截 user_detail 收集映射；找齐所有目标或滚到底部后结束"""
+    """切换到朋友私信并滚动好友列表收集映射；找齐所有目标或滚到底部后结束"""
     def on_resp(resp):
         handle_response_for_map(resp, mapping)
 
     page.on("response", on_resp)
     try:
         try:
-            page.locator(
-                'xpath=//*[@id="sub-app"]/div/div/div[1]/div[2]'
-            ).click(timeout=5000)
-        except Exception:
-            pass
+            page.locator(_FRIEND_TAB_XPATH).click(timeout=_FRIEND_TAB_CLICK_TIMEOUT_MS)
+        except Exception as exc:
+            logger.warning("点击朋友私信标签失败，将在当前列表继续收集: %s", exc)
+        try:
+            page.wait_for_function(
+                _VISIBLE_LIST_READY_JS,
+                timeout=_FRIEND_LIST_READY_TIMEOUT_MS,
+            )
+        except Exception as exc:
+            logger.warning("等待好友列表渲染超时: %s", exc)
         time.sleep(config.get("friendListTimeout", 2000) / 1000)
 
         page.evaluate(_GRID_TOP_JS)
@@ -320,8 +341,8 @@ def do_user_task(signer, username, targets, sent_targets):
 
     logger.info(f"开始处理账号 {username}（待发送 {len(remaining)}/{len(targets)}）")
 
-    # 收集映射；如果首次未收集齐，刷新页面重试一次
-    mapping = {}
+    # 复用 signer 导航前即常驻收集的映射表；若首次未收齐，刷新页面重试一次
+    mapping = signer.user_map
     for collect_try in range(2):
         scroll_and_find(page, mapping, remaining, logger)
         if mapping and _all_targets_found(mapping, remaining, matchMode):
