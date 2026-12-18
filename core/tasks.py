@@ -15,12 +15,21 @@ groupMatchMode = config.get("groupMatchMode", "name")
 
 _SCROLL_CONTAINER_JS = """
 () => {
-    const grids = document.querySelectorAll('.ReactVirtualized__Grid');
     let el = null;
-    for (const g of grids) {
-        if (g.clientHeight <= 0 || g.scrollHeight <= g.clientHeight) continue;
-        if (!g.querySelector('[class*="item-header-name-"]')) continue;
-        if (!el || g.scrollHeight > el.scrollHeight) el = g;
+    const newContainers = document.querySelectorAll('.conversationConversationListwrapper');
+    for (const c of newContainers) {
+        if (c.clientHeight > 0 && c.scrollHeight > c.clientHeight) {
+            el = c;
+            break;
+        }
+    }
+    if (!el) {
+        const grids = document.querySelectorAll('.ReactVirtualized__Grid');
+        for (const g of grids) {
+            if (g.clientHeight <= 0 || g.scrollHeight <= g.clientHeight) continue;
+            if (!g.querySelector('[class*="item-header-name-"]')) continue;
+            if (!el || g.scrollHeight > el.scrollHeight) el = g;
+        }
     }
     if (!el) el = document.querySelector('[class*="semi-list"]') ||
                    document.querySelector('#sub-app ul');
@@ -38,6 +47,13 @@ _SCROLL_CONTAINER_JS = """
 
 _GRID_TOP_JS = """
 () => {
+    const newContainers = document.querySelectorAll('.conversationConversationListwrapper');
+    for (const c of newContainers) {
+        if (c.clientHeight > 0) {
+            c.scrollTop = 0;
+            return;
+        }
+    }
     let el = null;
     document.querySelectorAll('.ReactVirtualized__Grid').forEach(g => {
         if (g.clientHeight > 0 && g.scrollHeight > g.clientHeight &&
@@ -48,10 +64,34 @@ _GRID_TOP_JS = """
 }
 """
 
-# 在主虚拟列表中定位目标并点击（限制在主 grid 内，避免误点隐藏容器）
+# 在会话列表中定位目标（兼容新版 IM 与旧版虚拟列表）
 _FIND_AND_CLICK_JS = """
 (arg) => {
     const nick = arg.nick, exact = arg.exact;
+    let newContainer = null;
+    document.querySelectorAll('.conversationConversationListwrapper').forEach(c => {
+        if (c.clientHeight > 0 && !newContainer) newContainer = c;
+    });
+    if (newContainer) {
+        const cr = newContainer.getBoundingClientRect();
+        let best = null, bestDist = Infinity, count = 0;
+        newContainer.querySelectorAll('.conversationConversationItemtitle').forEach(s => {
+            const text = (s.textContent || '').trim();
+            const hit = exact ? text === nick : text.indexOf(nick) >= 0;
+            if (!hit || s.offsetParent === null) return;
+            count++;
+            const row = s.closest('.conversationConversationItemwrapper') || s;
+            const r = row.getBoundingClientRect();
+            const dist = Math.max(0, cr.top - r.bottom, r.top - cr.bottom);
+            if (dist < bestDist) { bestDist = dist; best = row; }
+        });
+        if (!best) return 'not-in-dom';
+        best.scrollIntoView({block: 'nearest'});
+        const r = best.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return 'not-in-dom';
+        return {status: 'coord', x: r.left + r.width / 2, y: r.top + r.height / 2, count: count};
+    }
+
     let grid = null;
     document.querySelectorAll('.ReactVirtualized__Grid').forEach(g => {
         if (g.clientHeight > 0 && g.scrollHeight > g.clientHeight &&
@@ -79,6 +119,19 @@ _FIND_AND_CLICK_JS = """
 # 校验右侧聊天框已打开，且聊天窗口顶部标题确实切换为当前目标，防止发重给上一个人
 _CHAT_OPENED_JS = """
 (arg) => {
+    const newInput = document.querySelector('.messageEditorinputArea');
+    if (newInput && newInput.offsetParent !== null) {
+        if (!arg || !arg.nick) return true;
+        const headers = document.querySelectorAll('.RightPanelHeadertitle');
+        for (const h of headers) {
+            if (h.offsetParent === null) continue;
+            const text = (h.textContent || '').trim();
+            const hit = arg.exact ? text === arg.nick : text.indexOf(arg.nick) >= 0;
+            if (hit) return true;
+        }
+        return false;
+    }
+
     const input = document.querySelector('[class*="chat-input-"]');
     if (!input || input.offsetParent === null) return false;
     if (!arg || !arg.nick) return true;
@@ -97,11 +150,23 @@ _CHAT_OPENED_JS = """
 _SEND_CONFIRM_TIMEOUT_SEC = 8.0
 _SEND_POLL_INTERVAL_SEC = 0.4
 _EXPECTED_SNIPPET_LEN = 20
+_NEW_FRIEND_TAB_LABEL = "互关"
+_NEW_GROUP_TAB_LABEL = "群聊"
 _FRIEND_TAB_XPATH = 'xpath=//*[@id="sub-app"]/div/div/div[1]/div[2]'
 _FRIEND_TAB_CLICK_TIMEOUT_MS = 10000
 _FRIEND_LIST_READY_TIMEOUT_MS = 15000
+_NEW_CHAT_INPUT_SELECTOR = ".messageEditorinputArea"
+_LEGACY_CHAT_INPUT_XPATH = 'xpath=//div[contains(@class, "chat-input-")]'
 _VISIBLE_LIST_READY_JS = """
 () => {
+    const newContainers = document.querySelectorAll('.conversationConversationListwrapper');
+    for (const c of newContainers) {
+        if (c.clientHeight <= 0) continue;
+        const items = c.querySelectorAll('.conversationConversationItemtitle');
+        for (const el of items) {
+            if (el.offsetParent !== null) return true;
+        }
+    }
     const grids = document.querySelectorAll('.ReactVirtualized__Grid');
     for (const g of grids) {
         if (g.clientHeight <= 0) continue;
@@ -114,9 +179,41 @@ _VISIBLE_LIST_READY_JS = """
 }
 """
 
+_CLICK_TAG_JS = """
+(label) => {
+    const tags = document.querySelectorAll('.conversationFilterTagBartagItemLabel');
+    for (const t of tags) {
+        if ((t.textContent || '').trim() === label && t.offsetParent !== null) {
+            const r = t.getBoundingClientRect();
+            return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+        }
+    }
+    return null;
+}
+"""
+
 # 读取当前聊天窗口发送前后状态：输入框文本、发送按钮是否禁用、消息气泡数与尾部文本
 _CHAT_STATE_JS = """
 () => {
+    const newInput = document.querySelector('.messageEditorinputArea');
+    if (newInput && newInput.offsetParent !== null) {
+        const msgNodes = Array.from(
+            document.querySelectorAll('.messageMessageListlist .messageMessageBoxmessageBox')
+        );
+        // 新版消息列表倒序渲染，最新消息位于 DOM 最前 3 条
+        const tailTextList = msgNodes
+            .slice(0, 3)
+            .map(node => (node.innerText || '').trim());
+        return {
+            inputText: (newInput.innerText || newInput.textContent || '')
+                .replace(/[\u200B\uFEFF]/g, '')
+                .trim(),
+            sendDisabled: false,
+            messageCount: msgNodes.length,
+            tailTextList: tailTextList
+        };
+    }
+
     const input = document.querySelector('[class*="chat-input-"]');
     const sendBtn = document.querySelector('button.chat-btn');
     const box = document.querySelector('[class*="box-content-"]');
@@ -147,31 +244,42 @@ def _wait_chat_opened(page, nick, exact=True, timeout_sec=5.0):
 
 
 def _wait_message_delivered(
-    page, before_count, expected_snippet, timeout_sec=_SEND_CONFIRM_TIMEOUT_SEC
+    page, before_state, expected_snippet, timeout_sec=_SEND_CONFIRM_TIMEOUT_SEC
 ):
-    """轮询确认输入框已清空且消息列表新增了刚发出的消息"""
+    """轮询确认输入框已清空且消息列表已更新并包含刚发出的消息"""
+    before_count = before_state["messageCount"]
+    before_tail_list = before_state["tailTextList"]
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         chat_state = page.evaluate(_CHAT_STATE_JS)
-        delivered = (
-            not chat_state["inputText"] and chat_state["messageCount"] > before_count
+        snippet_matched = not expected_snippet or any(
+            expected_snippet in tail_text
+            for tail_text in chat_state["tailTextList"]
         )
-        if delivered and (
-            not expected_snippet
-            or any(
-                expected_snippet in tail_text
-                for tail_text in chat_state["tailTextList"]
-            )
-        ):
+        list_updated = (
+            chat_state["messageCount"] > before_count
+            or chat_state["tailTextList"] != before_tail_list
+            or snippet_matched
+        )
+        if not chat_state["inputText"] and list_updated and snippet_matched:
             return True
         time.sleep(_SEND_POLL_INTERVAL_SEC)
     return False
 
 
+def _get_chat_input_locator(page):
+    """获取当前页面的聊天输入框定位器（优先新版编辑器，回退旧版）"""
+    new_input = page.locator(_NEW_CHAT_INPUT_SELECTOR)
+    if new_input.count() > 0 and new_input.first.is_visible():
+        return new_input.first
+    legacy_input = page.locator(_LEGACY_CHAT_INPUT_XPATH)
+    legacy_input.wait_for(timeout=config.get("browserTimeout", 120000))
+    return legacy_input.first
+
+
 def _type_and_send(page, label, logger):
     """在已打开的聊天窗口中输入消息、触发发送并校验真实送达"""
-    chat_input = page.locator('xpath=//div[contains(@class, "chat-input-")]')
-    chat_input.wait_for(timeout=config.get("browserTimeout", 120000))
+    chat_input = _get_chat_input_locator(page)
 
     before_state = page.evaluate(_CHAT_STATE_JS)
     message = build_message()
@@ -198,13 +306,13 @@ def _type_and_send(page, label, logger):
 
     logger.debug(f"发送: {message[:50]}...")
     send_btn = page.locator("button.chat-btn:not([disabled])")
-    if send_btn.count() > 0:
+    if send_btn.count() > 0 and send_btn.first.is_visible():
         send_btn.first.click()
     else:
         chat_input.press("Enter")
 
     expected_snippet = line_list[0].strip()[:_EXPECTED_SNIPPET_LEN]
-    if not _wait_message_delivered(page, before_state["messageCount"], expected_snippet):
+    if not _wait_message_delivered(page, before_state, expected_snippet):
         logger.warning(f"给 {label} 发送后未确认送达（输入框或消息列表未更新），将重试")
         return False
 
@@ -230,8 +338,28 @@ def _all_targets_found(mapping, targets, mode):
 
 
 def handle_response_for_map(resp, mapping):
-    """拦截 user_detail 响应，更新 short_id 映射"""
-    if "user_detail" not in resp.url or resp.status != 200:
+    """拦截新版 /im/user/info/ 与旧版 user_detail 响应，更新目标映射"""
+    if resp.status != 200:
+        return
+    if "/im/user/info/" in resp.url:
+        try:
+            for user_info in resp.json().get("data", []):
+                uid = str(user_info.get("uid") or "").strip()
+                nickname = (user_info.get("nickname") or "").strip()
+                remark_name = (user_info.get("remark_name") or "").strip()
+                display_name = remark_name or nickname
+                if not uid or not display_name:
+                    continue
+                entry = {"nickname": display_name, "user_id": uid}
+                for key_field in ("short_id", "unique_id"):
+                    key_val = str(user_info.get(key_field) or "").strip()
+                    if key_val:
+                        mapping[key_val] = entry
+        except Exception as exc:
+            logger.debug("解析 /im/user/info/ 失败: %s", exc)
+        return
+
+    if "user_detail" not in resp.url:
         return
     try:
         data = resp.json()
@@ -242,21 +370,30 @@ def handle_response_for_map(resp, mapping):
             nick = user.get("nickname", "")
             if sid and uid:
                 mapping[sid] = {"nickname": nick, "user_id": uid}
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("解析 user_detail 失败: %s", exc)
+
+
+def _switch_friend_tab(page, logger):
+    """切换好友分组标签：优先新版“互关”，不存在时回退旧版“朋友私信”"""
+    tag_pos = page.evaluate(_CLICK_TAG_JS, _NEW_FRIEND_TAB_LABEL)
+    if tag_pos:
+        page.mouse.click(tag_pos["x"], tag_pos["y"])
+        return
+    try:
+        page.locator(_FRIEND_TAB_XPATH).click(timeout=_FRIEND_TAB_CLICK_TIMEOUT_MS)
+    except Exception as exc:
+        logger.warning("点击好友分组标签失败，将在当前列表继续收集: %s", exc)
 
 
 def scroll_and_find(page, mapping, targets, logger):
-    """切换到朋友私信并滚动好友列表收集映射；找齐所有目标或滚到底部后结束"""
+    """切换到好友分组并滚动好友列表收集映射；找齐所有目标或滚到底部后结束"""
     def on_resp(resp):
         handle_response_for_map(resp, mapping)
 
     page.on("response", on_resp)
     try:
-        try:
-            page.locator(_FRIEND_TAB_XPATH).click(timeout=_FRIEND_TAB_CLICK_TIMEOUT_MS)
-        except Exception as exc:
-            logger.warning("点击朋友私信标签失败，将在当前列表继续收集: %s", exc)
+        _switch_friend_tab(page, logger)
         try:
             page.wait_for_function(
                 _VISIBLE_LIST_READY_JS,
@@ -283,7 +420,15 @@ def scroll_and_find(page, mapping, targets, logger):
         time.sleep(1.0)
     finally:
         page.remove_listener("response", on_resp)
-    logger.debug(f"收集到 {len(mapping)} 个 short_id 映射")
+    logger.debug(f"收集到 {len(mapping)} 个目标映射")
+
+
+def _trigger_item_click(page, find_res):
+    """根据定位返回值触发点击（新版坐标点击 / 旧版 DOM 点击）"""
+    if isinstance(find_res, dict) and find_res.get("status") == "coord":
+        page.mouse.click(find_res["x"], find_res["y"])
+        return True
+    return isinstance(find_res, str) and find_res.startswith("clicked")
 
 
 def _locate_and_open_chat(page, nick, exact=True):
@@ -293,7 +438,7 @@ def _locate_and_open_chat(page, nick, exact=True):
 
     for _ in range(400):
         res = page.evaluate(_FIND_AND_CLICK_JS, {"nick": nick, "exact": exact})
-        if isinstance(res, str) and res.startswith("clicked"):
+        if _trigger_item_click(page, res):
             if _wait_chat_opened(page, nick, exact=exact, timeout_sec=5.0):
                 return True
 
@@ -302,7 +447,7 @@ def _locate_and_open_chat(page, nick, exact=True):
         if not moved:
             # 到达底部后最后检查一次
             res = page.evaluate(_FIND_AND_CLICK_JS, {"nick": nick, "exact": exact})
-            if isinstance(res, str) and res.startswith("clicked"):
+            if _trigger_item_click(page, res):
                 if _wait_chat_opened(page, nick, exact=exact, timeout_sec=5.0):
                     return True
             break
@@ -391,24 +536,26 @@ def do_group_task(signer, username, groups, sent_groups):
     # 重新导航到聊天页（私聊任务后可能跳到了 home）
     signer.goto_chat()
 
-    # 点击 "群消息" tab
+    # 点击群聊 tab：优先新版“群聊”，回退旧版“群消息”
     try:
-        tabs = page.evaluate("""
-        () => {
-            var divs = document.querySelectorAll('#sub-app > div > div > div:first-child > div');
-            for (var i = 0; i < divs.length; i++) {
-                var d = divs[i]; var r = d.getBoundingClientRect();
-                if (d.textContent.indexOf('群消息') >= 0) return {x: r.x + r.width/2, y: r.y + r.height/2};
+        tabs = page.evaluate(_CLICK_TAG_JS, _NEW_GROUP_TAB_LABEL)
+        if not tabs:
+            tabs = page.evaluate("""
+            () => {
+                var divs = document.querySelectorAll('#sub-app > div > div > div:first-child > div');
+                for (var i = 0; i < divs.length; i++) {
+                    var d = divs[i]; var r = d.getBoundingClientRect();
+                    if (d.textContent.indexOf('群消息') >= 0) return {x: r.x + r.width/2, y: r.y + r.height/2};
+                }
+                return null;
             }
-            return null;
-        }
-        """)
+            """)
         if tabs:
             page.mouse.click(tabs['x'], tabs['y'])
-            logger.debug("已点击群消息 tab")
-            time.sleep(5)
+            logger.debug("已点击群聊 tab")
+            time.sleep(3)
     except Exception as e:
-        logger.error(f"点击群消息 tab 失败: {e}")
+        logger.error(f"点击群聊 tab 失败: {e}")
         return remaining
 
     failed = []
