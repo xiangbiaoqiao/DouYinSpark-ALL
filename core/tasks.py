@@ -150,6 +150,8 @@ _CHAT_OPENED_JS = """
 _SEND_CONFIRM_TIMEOUT_SEC = 8.0
 _SEND_POLL_INTERVAL_SEC = 0.4
 _EXPECTED_SNIPPET_LEN = 20
+_POST_SEND_SETTLE_SEC = 1.0
+_PRE_CLOSE_FLUSH_SEC = 3.0
 _NEW_FRIEND_TAB_LABEL = "互关"
 _NEW_GROUP_TAB_LABEL = "群聊"
 _FRIEND_TAB_XPATH = 'xpath=//*[@id="sub-app"]/div/div/div[1]/div[2]'
@@ -210,7 +212,8 @@ _CHAT_STATE_JS = """
                 .trim(),
             sendDisabled: false,
             messageCount: msgNodes.length,
-            tailTextList: tailTextList
+            tailTextList: tailTextList,
+            newestText: tailTextList.length > 0 ? tailTextList[0] : ''
         };
     }
 
@@ -227,7 +230,8 @@ _CHAT_STATE_JS = """
         inputText: input ? (input.innerText || input.textContent || '').trim() : '',
         sendDisabled: sendBtn ? !!sendBtn.disabled : true,
         messageCount: msgNodes.length,
-        tailTextList: tailTextList
+        tailTextList: tailTextList,
+        newestText: tailTextList.length > 0 ? tailTextList[tailTextList.length - 1] : ''
     };
 }
 """
@@ -246,22 +250,21 @@ def _wait_chat_opened(page, nick, exact=True, timeout_sec=5.0):
 def _wait_message_delivered(
     page, before_state, expected_snippet, timeout_sec=_SEND_CONFIRM_TIMEOUT_SEC
 ):
-    """轮询确认输入框已清空且消息列表已更新并包含刚发出的消息"""
+    """轮询确认输入框已清空、消息列表真实变化且最新一条气泡为刚发出的消息"""
     before_count = before_state["messageCount"]
     before_tail_list = before_state["tailTextList"]
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         chat_state = page.evaluate(_CHAT_STATE_JS)
-        snippet_matched = not expected_snippet or any(
-            expected_snippet in tail_text
-            for tail_text in chat_state["tailTextList"]
-        )
         list_updated = (
             chat_state["messageCount"] > before_count
             or chat_state["tailTextList"] != before_tail_list
-            or snippet_matched
         )
-        if not chat_state["inputText"] and list_updated and snippet_matched:
+        newest_matched = (
+            not expected_snippet
+            or expected_snippet in chat_state.get("newestText", "")
+        )
+        if not chat_state["inputText"] and list_updated and newest_matched:
             return True
         time.sleep(_SEND_POLL_INTERVAL_SEC)
     return False
@@ -316,6 +319,7 @@ def _type_and_send(page, label, logger):
         logger.warning(f"给 {label} 发送后未确认送达（输入框或消息列表未更新），将重试")
         return False
 
+    time.sleep(_POST_SEND_SETTLE_SEC)
     logger.info(f"已给 {label} 发送续火花消息")
     return True
 
@@ -517,6 +521,8 @@ def do_user_task(signer, username, targets, sent_targets):
         if not ok:
             failed.append(target)
 
+    if sent_targets:
+        time.sleep(_PRE_CLOSE_FLUSH_SEC)
     logger.info(
         f"账号 {username} 私聊任务完成: 成功 {len(sent_targets)}/{len(targets)}，失败 {len(failed)}"
     )
@@ -574,6 +580,8 @@ def do_group_task(signer, username, groups, sent_groups):
         if not ok:
             failed.append(group_str)
 
+    if sent_groups:
+        time.sleep(_PRE_CLOSE_FLUSH_SEC)
     logger.info(f"群聊任务完成: {username}（失败 {len(failed)}）")
     return failed
 
